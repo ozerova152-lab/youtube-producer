@@ -241,7 +241,7 @@ def check_candidates(run: runs.Run, virals: list[dict], known: set[str]) -> list
         problems += _placeholders(CANDIDATES, where, fields, ["Канал", "Залёты", "Причина"])
         cid = fields.get("Канал", "").strip().strip("`")
         if cid in known:
-            problems.append(f"`{CANDIDATES}`, {where}: канал `{cid}` уже в `settings.yaml` "
+            problems.append(f"`{CANDIDATES}`, {where}: канал `{cid}` уже в `settings.yaml` или выбран автором "
                             "(конкурент или мой канал), предлагать его не нужно")
         elif cid in eligible:
             if cid in named:

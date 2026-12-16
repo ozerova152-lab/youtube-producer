@@ -10,7 +10,7 @@
 import re
 
 from produce.core import briefs as briefing
-from produce.core import runs
+from produce.core import planning_period, runs
 from produce.core import strategy as strategizing
 from produce.core.niche import _fields, _placeholders, _read, _split
 from produce.core.settings import SettingsError
@@ -19,12 +19,16 @@ PLAN = "plan.md"
 ACCEPTED, REJECTED, LATER = briefing.STATUSES
 MSG_DONE = "Месяц готов. Публикацию делаете вы"
 
-_WEEK = re.compile(r"^Неделя\s+(\d+)$")
+_WEEK = re.compile(r"^Неделя\s+(\d+)(?:\s+\((\d{4}-\d{2}-\d{2})\s*[—–-]\s*(\d{4}-\d{2}-\d{2})\))?$")
 _ITEM = re.compile(r"^-\s+Бриф\s+(\d+)\s+\(([^)]+)\):\s+«(.+)»\s+—\s+`briefs/(\d+)\.md`\s*$")
 
 
-def limits_from(settings: dict) -> tuple[int, int]:
-    """Минимум и максимум роликов в месяц из `publishing` в `settings.yaml`."""
+def limits_from(settings: dict, run: runs.Run | None = None) -> tuple[int, int]:
+    """Пределы выбранного периода или прежние месячные настройки."""
+    if run is not None:
+        period = planning_period.read(run)
+        if period is not None:
+            return period.minimum, period.maximum
     section = settings.get("publishing")
     section = section if isinstance(section, dict) else {}
     values = []
@@ -65,18 +69,25 @@ def check_plan(run: runs.Run, found: list[briefing.Brief], minimum: int, maximum
         return [(f"`{PLAN}`: файла нет в {run.path}. Статусы и пределы в порядке: соберите план "
                  "из принятых брифов")]
     head, weeks = _split(lines, "##")
+    period = planning_period.read(run)
+    if period is not None and len(weeks) > (period.days + 6) // 7:
+        problems.append(f"`{PLAN}`: слишком много недель за выбранный период ({period.days} дней)")
     head_fields = _fields(head)
+    if period is not None:
+        problems += planning_period.check_document_dates(head_fields, period, PLAN)
+    limits_field = "Пределы за период" if period is not None else "Пределы из настроек"
     problems += _placeholders(PLAN, "вверху файла", head_fields, ["Запуск", "Принятых брифов",
-                                                                  "Пределы из настроек"])
+                                                                  limits_field])
     accepted = {b.number: b for b in found if b.status == ACCEPTED}
     if head_fields.get("Принятых брифов", "").strip() not in ("", str(len(accepted))) \
             and not re.search(r"<[^>]+>", head_fields["Принятых брифов"]):
         problems.append(f"`{PLAN}`, вверху файла: «Принятых брифов» {head_fields['Принятых брифов']}, "
                         f"а принятых по статусам {len(accepted)}")
-    limits = head_fields.get("Пределы из настроек", "")
+    limits = head_fields.get(limits_field, "")
     if limits and not re.search(r"<[^>]+>", limits) and limits.replace(" ", "") not in (
             f"{minimum}–{maximum}", f"{minimum}-{maximum}"):
-        problems.append(f"`{PLAN}`, вверху файла: пределы «{limits}», а в `settings.yaml` "
+        source = "в выбранном периоде" if period is not None else "в `settings.yaml`"
+        problems.append(f"`{PLAN}`, вверху файла: пределы «{limits}», а {source} "
                         f"{minimum}–{maximum}")
 
     if not weeks:
@@ -89,6 +100,11 @@ def check_plan(run: runs.Run, found: list[briefing.Brief], minimum: int, maximum
             problems.append(f"`{PLAN}`: раздел «{title}» не распознан, нужны «Неделя 1», «Неделя 2» "
                             "и так далее")
             continue
+        if period is not None and 1 <= int(m[1]) <= (period.days + 6) // 7:
+            week_start, week_end = planning_period.week_bounds(period, int(m[1]))
+            if (m[2], m[3]) != (week_start.isoformat(), week_end.isoformat()):
+                problems.append(f"`{PLAN}`: у «Неделя {m[1]}» укажите даты "
+                                f"({week_start.isoformat()} — {week_end.isoformat()})")
         if int(m[1]) != expected_week:
             problems.append(f"`{PLAN}`: после «Неделя {expected_week - 1}» идёт «Неделя {m[1]}», "
                             "недели нумеруются подряд с 1")

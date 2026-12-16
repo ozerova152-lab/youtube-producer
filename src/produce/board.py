@@ -18,7 +18,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from produce.core import strategy
+from produce.core import planning_period, strategy
+from produce.core.competitor_reference import parse_reference
+from produce.core.errors import RunError
 from produce.core.files import write_text_atomic
 
 MAX_FILE = 2_000_000
@@ -107,6 +109,56 @@ def _ideas(data: bytes) -> list[dict]:
         raise BoardError("Файл идей повреждён или имеет неподдерживаемый формат") from exc
 
 
+def _competitor_reference(value: str) -> tuple[str, str | None]:
+    return parse_reference(value)
+
+
+def _normalise_competitors(channels: object) -> list[dict]:
+    if not isinstance(channels, list) or len(channels) > 100:
+        raise ValueError
+    output = []
+    seen = set()
+    for channel in channels:
+        if not isinstance(channel, dict) or not {"reference", "note"} <= channel.keys():
+            raise ValueError
+        if not channel.keys() <= {"reference", "note", "id", "status"}:
+            raise ValueError
+        ref, cid = _competitor_reference(channel["reference"])
+        note = channel["note"]
+        key = cid or ref.rsplit("/", 1)[-1].lower()
+        if key in seen or not isinstance(note, str) or len(note) > 500:
+            raise ValueError
+        supplied_id = channel.get("id")
+        supplied_status = channel.get("status")
+        if cid is not None:
+            if supplied_id is not None and supplied_id != cid:
+                raise ValueError
+            status = "resolved"
+        elif supplied_status == "resolved":
+            if not isinstance(supplied_id, str) or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", supplied_id):
+                raise ValueError
+            cid, status = supplied_id, "resolved"
+        elif supplied_id is None and supplied_status in (None, "pending", "not_found"):
+            status = supplied_status or "pending"
+        else:
+            raise ValueError
+        if supplied_status is not None and supplied_status != status:
+            raise ValueError
+        seen.add(key)
+        output.append({"reference": ref, "note": note, "id": cid, "status": status})
+    return output
+
+
+def _competitors(raw: bytes) -> list[dict]:
+    try:
+        data = json.loads(_text(raw))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            raise ValueError
+        return _normalise_competitors(data["channels"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise BoardError("Список каналов повреждён или содержит неверную ссылку") from exc
+
+
 @contextmanager
 def _writer_lock(run: Path):
     # Local board writers cooperate via this lock. External agents must use the
@@ -179,10 +231,91 @@ class BoardStore:
         except OSError as exc:
             raise BoardError("Не удалось открыть список запусков") from exc
 
+    def selected_competitors(self, channel: str) -> dict:
+        """Read the person's selected channels, separately from settings.yaml."""
+        path = _child(self._channel(channel), "selected_competitors.json")
+        raw = _read(path)
+        if raw is None:
+            return {"channels": [], "revision": None}
+        return {"channels": _competitors(raw), "revision": _revision(raw)}
+
+    def save_competitors(self, channel: str, channels: list[dict], revision: str | None) -> dict:
+        """Replace the explicit selection only if the file has not changed."""
+        base = self._channel(channel)
+        path = _child(base, "selected_competitors.json")
+        try:
+            normalised = _normalise_competitors(channels)
+            with _writer_lock(base):
+                current = _read(path)
+                previous = _competitors(current) if current is not None else []
+                previous_by_ref = {item["reference"]: item for item in previous}
+                for item in normalised:
+                    _, direct_id = _competitor_reference(item["reference"])
+                    if direct_id is None:
+                        old = previous_by_ref.get(item["reference"])
+                        if item["status"] != "pending" and (old is None or
+                                (item["id"], item["status"]) != (old["id"], old["status"])):
+                            raise BoardError("Состояние канала изменилось. Обновите страницу")
+                        if old is not None and item["status"] == "pending":
+                            item["id"], item["status"] = old["id"], old["status"]
+                payload = json.dumps({"version": 1, "channels": normalised}, ensure_ascii=False, indent=2) + "\n"
+                if len(payload.encode("utf-8")) > MAX_FILE:
+                    raise BoardError("Список каналов слишком большой")
+                if ((current is None and revision is not None) or
+                        (current is not None and (not isinstance(revision, str)
+                         or not hmac.compare_digest(_revision(current), revision)))):
+                    raise BoardError("Список изменился. Обновите страницу и повторите")
+                if _read(path) != current:
+                    raise BoardError("Список изменился. Обновите страницу и повторите")
+                write_text_atomic(path, payload)
+                return {"ok": True, "revision": _revision(payload.encode("utf-8"))}
+        except BoardError:
+            raise
+        except (OSError, TypeError, ValueError) as exc:
+            raise BoardError("Не удалось сохранить список каналов") from exc
+
+    def save_competitor_resolutions(self, channel: str, resolutions: list[dict], revision: str) -> dict:
+        """Store results returned by the explicitly confirmed YouTube lookup."""
+        base = self._channel(channel)
+        path = _child(base, "selected_competitors.json")
+        if not isinstance(resolutions, list) or len(resolutions) > 100:
+            raise BoardError("Некорректный результат проверки каналов")
+        with _writer_lock(base):
+            raw = _read(path)
+            if raw is None or not isinstance(revision, str) or not hmac.compare_digest(_revision(raw), revision):
+                raise BoardError("Список изменился. Обновите страницу и повторите")
+            selected = _competitors(raw)
+            by_ref = {item["reference"]: item for item in selected}
+            seen = set()
+            for result in resolutions:
+                if not isinstance(result, dict):
+                    raise BoardError("Некорректный результат проверки каналов")
+                ref, cid, status = result.get("reference"), result.get("id"), result.get("status")
+                if not isinstance(ref, str) or ref in seen or ref not in by_ref:
+                    raise BoardError("Список изменился. Обновите страницу и повторите")
+                _, direct_id = _competitor_reference(ref)
+                if direct_id is not None:
+                    if cid != direct_id or status not in {"resolved", "provided_id"}:
+                        raise BoardError("Некорректный результат проверки каналов")
+                elif status == "resolved" and isinstance(cid, str) and re.fullmatch(r"UC[A-Za-z0-9_-]{22}", cid):
+                    by_ref[ref]["id"], by_ref[ref]["status"] = cid, "resolved"
+                elif status == "not_found" and cid is None:
+                    by_ref[ref]["id"], by_ref[ref]["status"] = None, "not_found"
+                else:
+                    raise BoardError("Некорректный результат проверки каналов")
+                seen.add(ref)
+            payload = json.dumps({"version": 1, "channels": selected}, ensure_ascii=False, indent=2) + "\n"
+            _competitors(payload.encode("utf-8"))
+            if _read(path) != raw:
+                raise BoardError("Список изменился. Обновите страницу и повторите")
+            write_text_atomic(path, payload)
+            return {"ok": True, "revision": _revision(payload.encode("utf-8"))}
+
     def snapshot(self, channel: str, run: str) -> dict:
         base = self._run(channel, run)
         result = {"channel": channel, "run": run, "stage": None, "documents": {},
-                  "ideas": [], "ideas_revision": None, "briefs": [], "video_data": {}, "warnings": []}
+                  "ideas": [], "ideas_revision": None, "briefs": [], "video_data": {}, "warnings": [],
+                  "planning_period": None, "period_revision": None, "period_valid": True}
         try:
             raw = _read(_child(base, "run.json"))
             if raw is None:
@@ -193,6 +326,17 @@ class BoardStore:
             result["stage"] = meta["stage"]
         except (BoardError, ValueError, TypeError):
             result["warnings"].append("Этап запуска недоступен или повреждён")
+        try:
+            raw = _read(_child(base, planning_period.FILE))
+            if raw is not None:
+                data = json.loads(_text(raw))
+                parsed = planning_period.parse(data)
+                result["planning_period"] = data
+                result["planning_period"]["end_date"] = parsed.end_date.isoformat()
+                result["period_revision"] = _revision(raw)
+        except (BoardError, RunError, ValueError, TypeError):
+            result["period_valid"] = False
+            result["warnings"].append("Период планирования повреждён. Данные не изменены")
         for key, filename in DOCUMENTS.items():
             try:
                 raw = _read(_child(base, filename))
@@ -244,6 +388,36 @@ class BoardStore:
         except (OSError, BoardError):
             result["warnings"].append("Список брифов недоступен")
         return result
+
+    def save_period(self, channel: str, run: str, period: dict, revision: str | None) -> dict:
+        """Сохраняет выбор человека без перезаписи стратегии или чужого решения."""
+        base = self._run(channel, run)
+        path = _child(base, planning_period.FILE)
+        try:
+            if not isinstance(period, dict) or set(period) != {
+                "version", "days", "start_date", "min_items", "max_items", "week_confirmed"
+            }:
+                raise BoardError("Проверьте поля периода")
+            planning_period.parse(period)
+            payload = json.dumps(period, ensure_ascii=False, indent=2) + "\n"
+            with _writer_lock(base):
+                current = _read(path)
+                if current is not None:
+                    planning_period.parse(json.loads(_text(current)))
+                if ((current is None and revision is not None) or
+                        (current is not None and (not isinstance(revision, str)
+                         or not hmac.compare_digest(_revision(current), revision)))):
+                    raise BoardError("Период изменился. Обновите страницу и повторите")
+                if (base / "strategy.md").exists():
+                    raise BoardError("Стратегия уже подготовлена. Для другого периода создайте новый запуск")
+                if _read(path) != current:
+                    raise BoardError("Период изменился. Обновите страницу и повторите")
+                write_text_atomic(path, payload)
+                return {"ok": True, "revision": _revision(payload.encode("utf-8"))}
+        except BoardError:
+            raise
+        except (RunError, ValueError, TypeError, OSError) as exc:
+            raise BoardError("Проверьте дату, срок, пределы и подтверждение недели. Данные не изменены") from exc
 
     def save_ideas(self, channel: str, run: str, ideas: list[dict], revision: str | None) -> dict:
         """Save agent proposals without changing or removing a person's decisions."""
@@ -396,6 +570,8 @@ class BoardHandler(BaseHTTPRequestHandler):
                 self._json(200, {"token": self.server.token})
             elif path == "/api/channels":
                 self._json(200, {"channels": self.server.store.channels()})
+            elif len(parts) == 4 and parts[:2] == ["api", "channels"] and parts[3] == "competitors":
+                self._json(200, self.server.store.selected_competitors(parts[2]))
             elif len(parts) == 4 and parts[:2] == ["api", "channels"] and parts[3] == "runs":
                 self._json(200, {"runs": self.server.store.runs(parts[2])})
             elif len(parts) == 5 and parts[:2] == ["api", "channels"] and parts[3] == "runs":
@@ -423,7 +599,11 @@ class BoardHandler(BaseHTTPRequestHandler):
             self._json(403, {"error": "Доступ запрещён"})
             return
         parts = [unquote(x) for x in urlsplit(self.path).path.strip("/").split("/")]
-        if (len(parts) != 6 or parts[:2] != ["api", "channels"]
+        competitor_request = (len(parts) == 4 and parts[:2] == ["api", "channels"]
+                              and parts[3] == "competitors")
+        period_request = (len(parts) == 6 and parts[:2] == ["api", "channels"]
+                          and parts[3] == "runs" and parts[5] == "period")
+        if not competitor_request and not period_request and (len(parts) != 6 or parts[:2] != ["api", "channels"]
                 or parts[3] != "runs" or parts[5] != "decision"):
             self._json(404, {"error": "Действие не найдено"})
             return
@@ -434,9 +614,18 @@ class BoardHandler(BaseHTTPRequestHandler):
             if length < 1 or length > MAX_BODY:
                 raise BoardError("Недопустимый размер запроса")
             data = json.loads(self.rfile.read(length))
-            if not isinstance(data, dict) or set(data) != {"kind", "item", "status", "revision"}:
-                raise BoardError("Неверные параметры решения")
-            self._json(200, self.server.store.decide(parts[2], parts[4], **data))
+            if competitor_request:
+                if not isinstance(data, dict) or set(data) != {"channels", "revision"}:
+                    raise BoardError("Неверные параметры списка каналов")
+                self._json(200, self.server.store.save_competitors(parts[2], **data))
+            elif period_request:
+                if not isinstance(data, dict) or set(data) != {"period", "revision"}:
+                    raise BoardError("Неверные параметры периода")
+                self._json(200, self.server.store.save_period(parts[2], parts[4], **data))
+            else:
+                if not isinstance(data, dict) or set(data) != {"kind", "item", "status", "revision"}:
+                    raise BoardError("Неверные параметры решения")
+                self._json(200, self.server.store.decide(parts[2], parts[4], **data))
         except BoardError as exc:
             self._json(409 if "изменился" in str(exc) else 400, {"error": str(exc)})
         except (ValueError, TypeError, UnicodeDecodeError):

@@ -9,8 +9,8 @@
 
 import re
 
-from produce.core import runs
-from produce.core.errors import FileFormatError
+from produce.core import planning_period, runs
+from produce.core.errors import FileFormatError, RunError
 from produce.core.files import read_json
 from produce.core.niche import _fields, _placeholders, _read, _split
 
@@ -26,6 +26,9 @@ EVIDENCE = ["Мои лучшие ролики", "Мои слабые ролик�
 BALANCE = ["Длинные видео в месяц", "Shorts в месяц", "Посты в Сообществе в месяц",
            "Почему такой баланс"]
 FREQUENCY = ["Роликов в месяц", "Ритм публикаций"]
+PERIOD_BALANCE = ["Длинные видео за период", "Shorts за период", "Посты в Сообществе за период",
+                  "Почему такой баланс"]
+PERIOD_FREQUENCY = ["Роликов за период", "Ритм публикаций"]
 SECTIONS = {"Вводные": INPUTS, "Опора на данные": EVIDENCE, "Баланс форматов": BALANCE,
             "Частота": FREQUENCY}
 
@@ -82,9 +85,19 @@ def check(run: runs.Run) -> tuple[str | None, list[str]]:
     head_fields = _fields(head)
     problems += _placeholders(STRATEGY, "вверху файла", head_fields, ["Запуск"])
 
+    try:
+        period = planning_period.read(run)
+    except RunError as err:
+        return status, problems + [str(err)]
+    if period is not None:
+        problems += planning_period.check_document_dates(head_fields, period, STRATEGY)
+    required_sections = dict(SECTIONS)
+    if period is not None:
+        required_sections["Баланс форматов"] = PERIOD_BALANCE
+        required_sections["Частота"] = PERIOD_FREQUENCY
     by_title = dict(sections)
     fields_of: dict[str, dict[str, str]] = {}
-    for title, required in SECTIONS.items():
+    for title, required in required_sections.items():
         if title not in by_title:
             problems.append(f"`{STRATEGY}`: нет раздела «{title}»")
             continue
@@ -94,15 +107,23 @@ def check(run: runs.Run) -> tuple[str | None, list[str]]:
     balance, freq = fields_of.get("Баланс форматов"), fields_of.get("Частота")
     if balance is not None and freq is not None:
         where_b, where_f = "раздел «Баланс форматов»", "раздел «Частота»"
-        long_n, p1 = _count(balance, "Длинные видео в месяц", where_b)
-        short_n, p2 = _count(balance, "Shorts в месяц", where_b)
-        _, p3 = _count(balance, "Посты в Сообществе в месяц", where_b)
-        total, p4 = _count(freq, "Роликов в месяц", where_f)
+        long_name, short_name, post_name = (PERIOD_BALANCE if period else BALANCE)[:3]
+        total_name = (PERIOD_FREQUENCY if period else FREQUENCY)[0]
+        long_n, p1 = _count(balance, long_name, where_b)
+        short_n, p2 = _count(balance, short_name, where_b)
+        post_n, p3 = _count(balance, post_name, where_b)
+        total, p4 = _count(freq, total_name, where_f)
         problems += p1 + p2 + p3 + p4
         if None not in (long_n, short_n, total) and total != long_n + short_n:
             problems.append(
-                f"`{STRATEGY}`, {where_f}: «Роликов в месяц» {total}, а длинных и Shorts вместе "
+                f"`{STRATEGY}`, {where_f}: «{total_name}» {total}, а длинных и Shorts вместе "
                 f"{long_n + short_n}")
+
+    if period is not None and balance is not None and freq is not None and None not in (long_n, short_n, post_n):
+        materials = long_n + short_n + post_n
+        if not period.minimum <= materials <= period.maximum:
+            problems.append(f"`{STRATEGY}`, раздел «Баланс форматов»: всего {materials} материалов, "
+                            f"пределы периода {period.minimum}–{period.maximum}")
 
     if "Опора на данные" in fields_of:
         problems += _check_evidence(run, fields_of["Опора на данные"])
@@ -149,8 +170,12 @@ def format_counts(run: runs.Run) -> dict[str, int] | None:
         return None
     fields = _fields(sections["Баланс форматов"])
     result: dict[str, int] = {}
-    for key, name in (("long", "Длинные видео в месяц"), ("shorts", "Shorts в месяц"),
-                      ("post", "Посты в Сообществе в месяц")):
+    try:
+        period = planning_period.read(run)
+    except RunError:
+        return None
+    names = PERIOD_BALANCE if period else BALANCE
+    for key, name in zip(("long", "shorts", "post"), names[:3]):
         number, _ = _count(fields, name, "раздел «Баланс форматов»")
         if number is None:
             return None
@@ -163,6 +188,10 @@ def gate(run: runs.Run) -> list[str]:
     status, problems = read_status(run)
     if problems:
         return problems
+    try:
+        planning_period.read(run)
+    except RunError as err:
+        return [str(err)]
     if status != APPROVED:
         return [MSG_DRAFT]
     return []

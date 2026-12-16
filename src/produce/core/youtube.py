@@ -178,6 +178,15 @@ class YouTubeApi:
                                         id=",".join(ids))
         return [_channel(i) for i in self._run(req, COST_LIST).get("items", [])]
 
+    def channel_by_handle(self, handle: str) -> dict | None:
+        """Resolve one handle via channels.list (one unit), or return None."""
+        req = self._svc.channels().list(part="snippet", forHandle=handle)
+        items = self._run(req, COST_LIST).get("items", [])
+        if not items:
+            return None
+        item = items[0]
+        return {"id": item.get("id"), "title": item.get("snippet", {}).get("title", "")}
+
     def uploads(self, playlist_id: str, limit: int) -> list[dict]:
         """Последние загрузки канала через список загрузок, а не поиском (1 ед.)."""
         req = self._svc.playlistItems().list(part="contentDetails", playlistId=playlist_id,

@@ -3,9 +3,9 @@
 const sections = {
   ideas: {title:"Идеи для видео", description:"Выбирайте темы, которые хочется превратить в новые ролики.", overline:"ПРОСТРАНСТВО ИДЕЙ", heading:"Ваши идеи", subtitle:"Всё, что поможет выбрать следующую тему."},
   competitors: {title:"Конкуренты", description:"Каналы и находки, которые помогут лучше понять вашу нишу.", overline:"ОБЗОР НИШИ", heading:"Кандидаты в конкуренты", subtitle:"Материалы, подготовленные вашим продюсером."},
-  niche: {title:"Ваша ниша", description:"Общая картина, стратегия и направления развития канала.", overline:"ОСНОВА КАНАЛА", heading:"Анализ и стратегия", subtitle:"Опираемся на сохранённые материалы проекта."},
+  niche: {title:"Ваша ниша", description:"Краткие выводы и направления для вашего канала.", overline:"ОСНОВА КАНАЛА", heading:"Сводка и позиционирование", subtitle:"Выводы по имеющимся материалам, а не статистика всей ниши."},
   analytics: {title:"Аналитика ниши", description:"Что происходит в вашей теме и какие видео привлекают внимание.", overline:"ДАННЫЕ И ВЫВОДЫ", heading:"Результаты анализа", subtitle:"Информация из сохранённых отчётов продюсера."},
-  plan: {title:"Контент-план", description:"Принятые темы и план публикаций в одном пространстве.", overline:"ПЛАН НА МЕСЯЦ", heading:"План по неделям", subtitle:"Сохранённый план вашего выбранного запуска."},
+  plan: {title:"Контент-план", description:"Принятые темы и план публикаций в одном пространстве.", overline:"ПЛАН НА ПЕРИОД", heading:"План по неделям", subtitle:"Сохранённый план вашего выбранного запуска."},
   videos: {title:"Видео", description:"Брифы, сценарии и доступные данные о ваших роликах.", overline:"ВАШИ МАТЕРИАЛЫ", heading:"Работа над видео", subtitle:"Материалы, которые подготовил продюсер."},
 };
 const labels = {"":"На рассмотрении", "принят":"Принято", "отклонён":"Отклонено", "позже":"Позже", "черновик":"Черновик", "утверждена":"Утверждена"};
@@ -20,6 +20,10 @@ try {
 let state = {channel:typeof savedSelection.channel === "string" ? savedSelection.channel : "",
   run:typeof savedSelection.run === "string" ? savedSelection.run : "", section:"ideas", snapshot:null, token:"", busy:false};
 let requestNumber = 0;
+let competitorData = null;
+let competitorChannel = "";
+let competitorLoading = "";
+
 function rememberSelection() {
   try { localStorage.setItem("producer.board.selection", JSON.stringify({channel:state.channel, run:state.run})); }
   catch (_) { /* The current session remains usable without browser storage. */ }
@@ -214,14 +218,227 @@ function renderPlan(content, docs) {
   }
   content.append(documentCard("Полный план", docs.plan, "Все детали сохранённого плана."));
 }
-function renderNiche(content, docs) {
-  renderDocuments(content, docs, [["niche","Анализ ниши","Сохранённые выводы о вашей теме."],["strategy","Стратегия канала","Утвердить стратегию можете только вы."]], "Ниша пока не изучена", "Продолжите работу с агентом, чтобы получить анализ ниши и стратегию.");
-  if (docs.strategy) {
-    const card = Array.from(content.querySelectorAll(".document-card")).find((node) => node.querySelector("h3").textContent === "Стратегия канала");
-    if (card) {
-      card.append(statusNode(docs.strategy.status));
-      addChoices(card, "strategy", "strategy", docs.strategy.status, docs.strategy.revision, [["утверждена","Утвердить"],["черновик","Вернуть в черновик"]]);
+async function savePeriod(form, selected) {
+  if (state.busy || !form.reportValidity()) return;
+  const data = new FormData(form);
+  const days = Number(data.get("days"));
+  if (days === 7 && data.get("week_confirmed") !== "yes") {
+    showAlert("Для недельного плана подтвердите ваш выбор.", true);
+    return;
+  }
+  const minimum = Number(data.get("min_items"));
+  const maximum = Number(data.get("max_items"));
+  if (minimum > maximum) {
+    showAlert("Минимальное количество не может быть больше максимального.", true);
+    return;
+  }
+  const channel = state.channel;
+  const run = state.run;
+  const destination = baseURL() + "/period";
+  state.busy = true;
+  form.querySelector("button[type=submit]").disabled = true;
+  $("#channel").disabled = true; $("#run").disabled = true;
+  try {
+    if (!state.token) state.token = (await getJSON("/api/session")).token;
+    const period = {version:1, days, start_date:String(data.get("start_date")),
+      min_items:minimum, max_items:maximum, week_confirmed:data.get("week_confirmed") === "yes"};
+    await getJSON(destination, {method:"POST",
+      headers:{"Content-Type":"application/json", "X-Board-Token":state.token},
+      body:JSON.stringify({period, revision:selected.period_revision})});
+    if (channel !== state.channel || run !== state.run) {
+      showAlert("Период сохранён для ранее выбранного запуска.");
+    } else {
+      const loaded = await loadSnapshot();
+      showAlert(loaded ? "Период сохранён. Продолжите работу с агентом." :
+        "Период сохранён, но данные не обновились. Нажмите «Обновить».", !loaded);
     }
+  } catch (err) {
+    showAlert(err.message, true);
+    form.querySelector("button[type=submit]").disabled = false;
+  } finally {
+    state.busy = false;
+    $("#channel").disabled = $("#channel").options.length <= 1;
+    $("#run").disabled = $("#run").options.length <= 1;
+  }
+}
+function renderPeriod(content, snapshot) {
+  const card = element("article", "card document-card");
+  card.append(element("h3", "", "Период стратегии"));
+  const saved = snapshot.planning_period;
+  if (saved) card.append(element("p", "", "Выбрано " + saved.days + " дней: с " + saved.start_date +
+    " по " + saved.end_date + ". Материалов за период: " + saved.min_items + "–" + saved.max_items + "."));
+  if (!snapshot.period_valid) {
+    card.append(element("p", "", "Период повреждён. Обратитесь к агенту для проверки файла."));
+    content.append(card); return;
+  }
+  if (snapshot.documents.strategy) {
+    if (!saved) card.append(element("p", "", "Действующая стратегия использует прежний месячный формат."));
+    card.append(element("p", "", "Чтобы выбрать другой период, начните новый запуск с агентом."));
+    content.append(card); return;
+  }
+  card.append(element("p", "", "Выберите срок и пределы для этого периода. Месяц помогает оценить несколько публикаций; неделю тоже можно выбрать."));
+  const form = element("form", "period-form");
+  const periodLabel = element("label", "", "Срок стратегии");
+  const duration = element("select"); duration.name = "days"; duration.required = true;
+  duration.append(option("", "Выберите срок"), option("7", "Неделя"), option("14", "Две недели"),
+    option("30", "Месяц — 30 дней"), option("90", "Три месяца — 90 дней"));
+  duration.value = saved ? String(saved.days) : ""; periodLabel.append(duration);
+  function input(label, name, type, value) {
+    const wrapper = element("label", "", label); const field = element("input");
+    field.name = name; field.type = type; field.required = true;
+    if (type === "number") { field.min = "0"; field.max = "10000"; field.step = "1"; }
+    if (value !== undefined) field.value = String(value);
+    wrapper.append(field); return wrapper;
+  }
+  const confirmation = element("label", "", "Подтверждаю планирование на неделю");
+  const checkbox = element("input"); checkbox.type = "checkbox"; checkbox.name = "week_confirmed"; checkbox.value = "yes";
+  confirmation.prepend(checkbox);
+  const weekHint = element("p", "notice error", "Неделя даёт мало времени на оценку результата. Месячный план можно корректировать каждую неделю.");
+  function showWeek() { const weekly = duration.value === "7"; confirmation.hidden = !weekly; weekHint.hidden = !weekly; checkbox.required = weekly; }
+  duration.addEventListener("change", showWeek);
+  form.append(periodLabel, input("Дата начала", "start_date", "date", saved && saved.start_date),
+    input("Минимум материалов за период", "min_items", "number", saved && saved.min_items),
+    input("Максимум материалов за период", "max_items", "number", saved && saved.max_items),
+    weekHint, confirmation);
+  if (saved && saved.days === 7) checkbox.checked = Boolean(saved.week_confirmed);
+  showWeek();
+  const submit = element("button", "", "Сохранить период"); submit.type = "submit"; form.append(submit);
+  form.addEventListener("submit", (event) => { event.preventDefault(); savePeriod(form, snapshot); });
+  card.append(form); content.append(card);
+}
+function competitorsURL(channel) {
+  return "/api/channels/" + encodeURIComponent(channel) + "/competitors";
+}
+async function loadCompetitors(channel) {
+  if (!channel || competitorLoading === channel) return;
+  competitorLoading = channel;
+  try {
+    const data = await getJSON(competitorsURL(channel));
+    if (state.channel !== channel) return;
+    competitorData = data;
+    competitorChannel = channel;
+    if (state.section === "competitors") render();
+  } catch (err) {
+    if (state.channel === channel) {
+      competitorData = {channels:[], revision:null, error:err.message};
+      competitorChannel = channel;
+      if (state.section === "competitors") render();
+      showAlert(err.message, true);
+    }
+  } finally {
+    if (competitorLoading === channel) competitorLoading = "";
+  }
+}
+async function updateCompetitors(channels, revision) {
+  if (state.busy) return;
+  const channel = state.channel;
+  state.busy = true;
+  try {
+    if (!state.token) state.token = (await getJSON("/api/session")).token;
+    await getJSON(competitorsURL(channel), {method:"POST", headers:{"Content-Type":"application/json", "X-Board-Token":state.token}, body:JSON.stringify({channels, revision})});
+    if (state.channel === channel) {
+      competitorData = null;
+      await loadCompetitors(channel);
+      showAlert("Список каналов сохранён. Данные YouTube ещё не запрашивались.");
+    }
+  } catch (err) { showAlert(err.message, true); }
+  finally { state.busy = false; }
+}
+function renderCompetitors(content, docs) {
+  // The existing results stay visible while the separate personal list loads.
+  if (docs.competitors) {
+    content.append(documentCard("Кандидаты в конкуренты", docs.competitors, "Список, подготовленный продюсером."));
+  }
+  const card = element("article", "card");
+  card.append(element("h3", "", "Мои выбранные каналы"));
+  if (competitorChannel !== state.channel || competitorData === null) {
+    card.append(element("p", "", "Загружаем ваши каналы…"));
+    content.append(card);
+    loadCompetitors(state.channel);
+    return;
+  }
+  if (competitorData.error) {
+    card.append(element("p", "", "Не удалось открыть список. Обновите страницу."));
+    content.append(card);
+    return;
+  }
+  const channels = Array.isArray(competitorData.channels) ? competitorData.channels : [];
+  if (!channels.length) card.append(element("p", "", "Своих каналов пока нет"));
+  const statusNames = {resolved:"ID указан", pending:"Ожидает проверки", not_found:"Канал не найден"};
+  for (const item of channels) {
+    const row = element("div", "document-preview");
+    row.append(element("strong", "", item.reference), element("p", "", statusNames[item.status] || "Ожидает проверки"));
+    if (item.note) row.append(element("p", "", item.note));
+    const remove = element("button", "", "Убрать"); remove.type = "button";
+    remove.setAttribute("aria-label", "Убрать канал " + item.reference);
+    remove.addEventListener("click", () => updateCompetitors(channels.filter((entry) => entry.reference !== item.reference), competitorData.revision));
+    row.append(remove); card.append(row);
+  }
+  const form = element("form", "period-form");
+  const linkLabel = element("label", "", "Ссылка или ID канала");
+  const link = element("input"); link.name = "reference"; link.required = true; link.maxLength = 200;
+  link.placeholder = "@имя или ссылка YouTube"; linkLabel.append(link);
+  const noteLabel = element("label", "", "Почему интересен канал");
+  const note = element("input"); note.name = "note"; note.maxLength = 500; noteLabel.append(note);
+  const submit = element("button", "", "Добавить канал"); submit.type = "submit";
+  form.append(linkLabel, noteLabel, submit);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const reference = link.value.trim();
+    if (!reference) { showAlert("Укажите ссылку или ID канала.", true); return; }
+    updateCompetitors([...channels, {reference, note:note.value.trim()}], competitorData.revision);
+  });
+  card.append(form, element("p", "card-source", "Ссылка @имя сохраняется для проверки. Поиск и сбор потребуют отдельного подтверждения квоты."));
+  content.append(card);
+}
+function renderNiche(content, docs) {
+  if (!docs.niche && !docs.strategy) {
+    content.append(empty("Сводки пока нет", "Попросите агента изучить нишу и подготовить выводы для канала."));
+    return;
+  }
+  if (docs.niche) {
+    const text = docs.niche.content || "";
+    const card = element("article", "card document-card");
+    card.append(element("h3", "", "Сводка ниши"));
+    card.append(element("p", "", "Направления и выводы из сохранённого анализа. За подробными данными перейдите в «Аналитику ниши»."));
+    const lines = text.split(/\r?\n/);
+    const summaryStart = lines.findIndex((line) => /^##\s+Сводка и позиционирование\s*$/.test(line));
+    if (summaryStart !== -1) {
+      for (const line of lines.slice(summaryStart + 1)) {
+        if (/^##\s+/.test(line)) break;
+        const value = line.trim();
+        if (!value) continue;
+        if (/^###\s+/.test(value)) {
+          card.append(element("h4", "", value.replace(/^###\s+/, "")));
+        } else {
+          card.append(element("p", "", value.replace(/^-\s+/, "")));
+        }
+      }
+    }
+    const findings = text.split(/\r?\n/)
+      .filter((line) => /^-\s*Что объединяет\s*:/i.test(line))
+      .map((line) => line.replace(/^-\s*Что объединяет\s*:\s*/i, "").trim())
+      .filter(Boolean);
+    if (findings.length) {
+      card.append(element("h4", "", "Выводы по найденным темам"));
+      const list = element("ul", "");
+      for (const finding of findings) list.append(element("li", "", finding));
+      card.append(list);
+    } else {
+      card.append(element("p", "", "Пока нет структурированных выводов. Откройте документ или попросите агента подготовить сводку и рекомендации."));
+    }
+    const format = text.match(/^-\s*Shorts\s*\(до 3 минут\)\s*:\s*(\d+)/im);
+    if (format) card.append(element("p", "", "В этой выборке роликов короче трёх минут: " + format[1] + ". Длительность сама по себе не определяет формат Shorts."));
+    card.append(element("p", "card-source", "Для вывода о росте или спаде ниши недостаточно данных без сравнения сопоставимых периодов."));
+    fullText(card, text.replace(/Shorts \(до 3 минут\)/g, "Ролики короче трёх минут (по длительности)"), "Открыть полный анализ ниши");
+    sourceLine(card, docs.niche.source);
+    content.append(card);
+  }
+  if (docs.strategy) {
+    const card = documentCard("Стратегия канала", docs.strategy, "Утвердить стратегию можете только вы.");
+    card.append(statusNode(docs.strategy.status));
+    addChoices(card, "strategy", "strategy", docs.strategy.status, docs.strategy.revision, [["утверждена","Утвердить"],["черновик","Вернуть в черновик"]]);
+    content.append(card);
   }
 }
 function videoRecords(data) {
@@ -269,14 +486,18 @@ function render() {
   $("#agent-no-selection").hidden = Boolean(snapshot);
   $("#copy-status").textContent = "";
   $("#agent-prompt").textContent = snapshot
-    ? "Продолжи месяц с доской.\nКанал: " + JSON.stringify(state.channel)
+    ? "Продолжи месяц с доской. Учти выбранный период стратегии.\nКанал: " + JSON.stringify(state.channel)
       + "\nЗапуск: " + JSON.stringify(state.run)
     : "";
   $("#stage-panel").hidden = !snapshot;
   $("#idea-count").textContent = snapshot && snapshot.ideas && snapshot.ideas.length ? String(snapshot.ideas.length) : "";
   $("#section-count").textContent = "";
   if (!snapshot) {
-    content.append(empty(state.channel ? "Выберите запуск" : "Начнём с канала", state.channel ? "В этом канале пока нет доступных запусков. Попросите агента начать месяц." : "Каналов пока нет. Напишите агенту: «Подготовь демонстрационный канал для доски» — или начните настройку своего канала."));
+    if (state.section === "competitors" && state.channel) {
+      renderCompetitors(content, {});
+    } else {
+      content.append(empty(state.channel ? "Выберите запуск" : "Начнём с канала", state.channel ? "В этом канале пока нет доступных запусков. Попросите агента начать месяц." : "Каналов пока нет. Напишите агенту: «Подготовь демонстрационный канал для доски» — или начните настройку своего канала."));
+    }
     return;
   }
   $("#stage-name").textContent = snapshot.stage || "Этап недоступен";
@@ -293,9 +514,9 @@ function render() {
   const docs = snapshot.documents || {};
   switch (state.section) {
     case "ideas": renderIdeas(content, snapshot); break;
-    case "competitors": renderDocuments(content, docs, [["competitors","Кандидаты в конкуренты","Список, подготовленный продюсером."]], "Конкурентов пока нет", "Когда агент подготовит список, он появится здесь."); break;
-    case "niche": renderNiche(content, docs); break;
-    case "analytics": renderDocuments(content, docs, [["report","Отчёт по видео","Открытые данные и результаты отбора."],["analysis","Разбор результатов","Выводы продюсера по доступным данным."],["covers","Разбор обложек","Сохранённые наблюдения по обложкам."]], "Аналитика пока не готова", "После сбора и анализа результаты появятся в этом разделе."); break;
+    case "competitors": renderCompetitors(content, docs); break;
+    case "niche": renderPeriod(content, snapshot); renderNiche(content, docs); break;
+    case "analytics": content.append(element("p", "card-source", "Данные относятся к выбранному запуску и его выборке. Они не показывают рост или спад всей ниши.")); renderDocuments(content, docs, [["report","Отчёт по видео","Открытые данные и результаты отбора."],["analysis","Разбор результатов","Выводы продюсера по доступным данным."],["covers","Разбор обложек","Сохранённые наблюдения по обложкам."]], "Аналитика пока не готова", "После сбора и анализа результаты появятся в этом разделе."); break;
     case "plan": renderPlan(content, docs); break;
     case "videos": renderVideos(content, snapshot); break;
   }
@@ -307,7 +528,7 @@ async function refresh() {
   try { await loadChannels(); } catch (err) { state.snapshot = null; render(); showAlert(err.message, true); }
 }
 $("#channel").addEventListener("change", async (event) => {
-  state.channel = event.target.value; state.run = ""; state.snapshot = null; rememberSelection(); showAlert(""); render();
+  state.channel = event.target.value; state.run = ""; state.snapshot = null; competitorData = null; competitorChannel = ""; rememberSelection(); showAlert(""); render();
   try { await loadRuns(); } catch (err) { state.snapshot = null; render(); showAlert(err.message, true); }
 });
 $("#run").addEventListener("change", (event) => { state.run = event.target.value; state.snapshot = null; showAlert(""); render(); loadSnapshot(); });

@@ -223,7 +223,17 @@ def _collect(channel: Path, segment_id: str | None, confirm: bool, env_file: Pat
             raise RunError(f"Укажите сегмент: --segment ({', '.join(ids)})")
         segment_id = ids[0]
     segment = get_segment(settings, segment_id)
-    plan = collecting.make_plan(settings, segment)
+    from produce.board import BoardError, BoardStore
+    from produce.core import competitor_resolution, selected_channels
+
+    store = BoardStore(channel.resolve().parent)
+    try:
+        selected = store.selected_competitors(channel.resolve().name)
+    except BoardError as exc:
+        raise RunError(str(exc)) from exc
+    selected_ids = [item["id"] for item in selected["channels"] if item.get("id")]
+    pending_units = competitor_resolution.estimate_resolution(selected["channels"])
+    plan = collecting.make_plan(settings, segment, selected_competitors=selected_ids)
 
     key = load_api_key(env_file)
     if key is None:
@@ -242,32 +252,81 @@ def _collect(channel: Path, segment_id: str | None, confirm: bool, env_file: Pat
 
     typer.echo("Считаю расход квоты…")
     est = collecting.estimate(plan, cache)
+    # Each unresolved handle may need lookup, channel metadata, uploads and video details.
+    # This intentionally overestimates overlaps and batching before the IDs are known.
+    extra_units = pending_units * 4
+    estimated_total = est.total + extra_units
     available = quota.remaining_today(ledger)
     runs.advance_stage(run, "оценка квоты")
     _refresh_overview(channel, run)
-    if est.total > available:
+    if estimated_total > available:
         runs.set_awaiting(run, False)
         raise ProduceError(
-            f"Нужно ~{_num(est.total)}, доступно {_num(available)}. "
+            f"Нужно ~{_num(estimated_total)}, доступно {_num(available)}. "
             "Продолжим завтра, прогресс сохранится"
         )
     if not confirm:
+        if selected["revision"] is not None:
+            run.data["competitor_estimate"] = {"revision": selected["revision"], "total": estimated_total}
+        else:
+            run.data.pop("competitor_estimate", None)
         runs.set_awaiting(run, True)
+        if pending_units:
+            typer.echo(f"Нужно проверить ссылок: {pending_units} канал(ов); проверка включена в оценку.")
         typer.echo(
-            f"Расход: ~{_num(est.total)} из {_num(quota.DAILY_LIMIT)} единиц "
+            f"Расход: ~{_num(estimated_total)} из {_num(quota.DAILY_LIMIT)} единиц "
             f"({est.searches} {plural(est.searches, 'поиск', 'поиска', 'поисков')}, "
-            f"{est.requests} {plural(est.requests, 'запрос', 'запроса', 'запросов')}; "
+            f"{est.requests + extra_units} {plural(est.requests + extra_units, 'запрос', 'запроса', 'запросов')}; "
             f"в сумму входит до {est.comment_units} на комментарии залётов). "
             "На сегодня хватает. Запускаем сбор?"
         )
         typer.echo("Жду вашего «да».")
         return
 
+    previous_estimate = run.data.get("competitor_estimate")
+    if ((selected["revision"] is not None or previous_estimate is not None)
+            and (not isinstance(previous_estimate, dict) or not run.data.get("awaiting_confirmation")
+                 or previous_estimate.get("revision") != selected["revision"]
+                 or previous_estimate.get("total") != estimated_total)):
+        runs.set_awaiting(run, False)
+        raise RunError("Список каналов или оценка изменились. Запустите оценку квоты заново и подтвердите её")
     runs.set_awaiting(run, False)
     api = YouTubeApi(key, on_request=lambda cost: runs.record_usage(run, cost, 1, ledger))
     try:
+        if pending_units:
+            current_revision = selected["revision"]
+
+            def save_result(result: dict) -> None:
+                nonlocal current_revision
+                if result["status"] == "provided_id":
+                    return
+                try:
+                    current_revision = store.save_competitor_resolutions(
+                        channel.resolve().name, [result], current_revision)["revision"]
+                except BoardError as exc:
+                    raise RunError(str(exc)) from exc
+
+            resolved = competitor_resolution.resolve_selected(
+                selected["channels"], api, confirmed=True, available_units=available,
+                on_result=save_result)
+            missing = [item for item in resolved["channels"] if item["status"] == "not_found"]
+            if missing:
+                raise RunError(f"YouTube не нашёл каналов: {len(missing)}. Проверьте ссылки на доске и повторите оценку")
+            selected_ids = [item["id"] for item in resolved["channels"] if item["id"]]
+            plan = collecting.make_plan(settings, segment, selected_competitors=selected_ids)
         summary = collecting.collect(run, plan, api, cache,
                                      progress=lambda text: typer.echo(f"Собираю: {text}…"))
+        if selected["revision"] is not None or (run.path / selected_channels.FILE).exists():
+            if pending_units:
+                # Use the exact notes and references approved before this collection,
+                # with IDs resolved during it; later UI changes belong to a later run.
+                selected_for_run = resolved["channels"]
+            else:
+                selected_for_run = selected["channels"]
+            snapshot = selected_channels.write_snapshot(run.path, selected_for_run, cache, collecting.now())
+            unavailable = sum(item["status"] == "unavailable" for item in snapshot)
+            if unavailable:
+                typer.echo(f"Внимание: выбранных каналов недоступно: {unavailable}. Проверьте ссылки и доступность.")
     except QuotaExceededError:
         # До завтра квота считается потраченной: повторный запуск сегодня не стучится зря.
         quota.mark_exhausted(ledger)
@@ -654,7 +713,7 @@ def _check_step(channel: Path, run: runs.Run, step: str, settings: dict) -> list
         runs.advance_stage(run, briefing.STAGE_DECISION)
         typer.echo(f"Проверено брифов: {len(found)}, ошибок нет")
         return []
-    minimum, maximum = planning.limits_from(settings)
+    minimum, maximum = planning.limits_from(settings, run)
     found, problems = planning.check(run, minimum, maximum)
     problems += briefing.check_plan_idea_links(run, found)
     if problems:
@@ -663,7 +722,8 @@ def _check_step(channel: Path, run: runs.Run, step: str, settings: dict) -> list
     runs.advance_stage(run, runs.FINAL_STAGE)
     typer.echo(f"Проверено: план из {accepted} принятых брифов, пределы {minimum}–{maximum}, "
                "ошибок нет")
-    typer.echo(planning.MSG_DONE)
+    typer.echo("План готов. Публикацию делаете вы" if (run.path / "planning_period.json").exists()
+               else planning.MSG_DONE)
     return []
 
 
@@ -701,8 +761,11 @@ def check_files(
             typer.echo(f"Проверено: разбор по {count} {plural(count, 'залёту', 'залётам', 'залётам')}, "
                        "ошибок нет")
         if niche_written and not problems:
+            from produce.core import selected_channels
+
             plan = collecting.make_plan(settings, seg)
-            known = set(plan.competitors) | ({plan.my_channel} if plan.my_channel else set())
+            known = (set(plan.competitors) | selected_channels.selected_ids(run.path)
+                     | ({plan.my_channel} if plan.my_channel else set()))
             problems = (niching.check_niche(run, virals)
                         + niching.check_candidates(run, virals, known))
             if not problems:

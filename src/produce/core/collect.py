@@ -91,7 +91,7 @@ class Plan:
         return f"{self.region}|{self.language}|{query}"
 
 
-def make_plan(settings: dict, segment: dict) -> Plan:
+def make_plan(settings: dict, segment: dict, selected_competitors: list[str] | None = None) -> Plan:
     seg_id = str(segment["id"])
     language = str(segment.get("language", "ru"))
     words = settings.get("keywords") or {}
@@ -103,6 +103,7 @@ def make_plan(settings: dict, segment: dict) -> Plan:
         cid = item.get("id") if isinstance(item, dict) else item
         if cid:
             comps.append(str(cid))
+    comps = list(dict.fromkeys(comps + (selected_competitors or [])))
     return Plan(seg_id, str(segment.get("region", "")), language,
                 [str(k) for k in keywords], comps, my_channel_id(settings))
 
@@ -125,10 +126,13 @@ def estimate(plan: Plan, cache: Cache) -> Estimate:
 
     comps = set(plan.competitors)
     authors = {r["channel_id"] for r in found} | comps | ({plan.my_channel} if plan.my_channel else set())
+    # Explicitly selected channels deserve another attempt after a fresh quota
+    # confirmation; ordinary unavailable authors remain skipped as before.
+    unavailable = set(cache.progress["unavailable_channels"])
     channels_missing = len({c for c in authors if c not in cache.channels
-                            and c not in cache.progress["unavailable_channels"]}) + unknown
-    need_recent = [c for c in authors if "recent_ids" not in cache.channels.get(c, {})
-                   and c not in cache.progress["unavailable_channels"]]
+                            and (c not in unavailable or c in comps)}) + unknown
+    need_recent = [c for c in authors if _needs_recent(cache.channels.get(c, {}), c in comps)
+                   and (c not in unavailable or c in comps)]
     playlists = len(need_recent) + unknown
     recent_ids = sum(COMPETITOR_UPLOADS if c in comps else AUTHOR_UPLOADS for c in need_recent)
     recent_ids += unknown * AUTHOR_UPLOADS
@@ -204,6 +208,12 @@ def _collect(plan: Plan, api: YouTubeApi, cache: Cache, progress: Callable[[str]
     authors = sorted({r["channel_id"] for r in found} | comps
                      | ({plan.my_channel} if plan.my_channel else set()))
     progress("каналы")
+    # This is reached only for a confirmed collection. Clear explicitly selected
+    # IDs so a previous unavailable response does not permanently block a retry.
+    unavailable = cache.progress["unavailable_channels"]
+    if any(cid in comps for cid in unavailable):
+        cache.progress["unavailable_channels"] = [cid for cid in unavailable if cid not in comps]
+        cache.save()
     missing = [c for c in authors if c not in cache.channels
                and c not in cache.progress["unavailable_channels"]]
     for batch in _batches(missing):
@@ -213,9 +223,12 @@ def _collect(plan: Plan, api: YouTubeApi, cache: Cache, progress: Callable[[str]
         cache.progress["unavailable_channels"] += [c for c in batch
                                                    if c not in {g["id"] for g in got}]
         cache.save()
-    for cid in comps:
-        if cid in cache.channels:
-            cache.channels[cid]["competitor"] = True
+    # A channel removed from the selection is no longer marked as a competitor.
+    # Authors still in this collection keep the old flag until their cache mode
+    # is checked, so a competitor's shorter, date-filtered history is refreshed.
+    for cid, channel in cache.channels.items():
+        if cid not in authors and cid not in comps:
+            channel.pop("competitor", None)
     cache.save()
 
     progress("последние ролики каналов")
@@ -224,10 +237,24 @@ def _collect(plan: Plan, api: YouTubeApi, cache: Cache, progress: Callable[[str]
         ch = cache.channels.get(cid)
         if ch is None:
             continue
-        if "recent_ids" not in ch:
-            _fetch_recent(api, cache, ch, cid in comps, since)
+        competitor = cid in comps
+        if _needs_recent(ch, competitor):
+            _fetch_recent(api, cache, ch, competitor, since)
+        if competitor:
+            ch["competitor"] = True
+        else:
+            ch.pop("competitor", None)
         recent += ch["recent_ids"]
+    cache.save()
     _fetch_videos(api, cache, sorted(set(recent)))
+
+
+def _needs_recent(channel: dict, competitor: bool) -> bool:
+    if "recent_ids" not in channel:
+        return True
+    if competitor:
+        return channel.get("competitor_uploads") != COMPETITOR_UPLOADS
+    return bool(channel.get("competitor") or channel.get("competitor_uploads"))
 
 
 def _fetch_recent(api: YouTubeApi, cache: Cache, channel: dict, competitor: bool,
@@ -244,6 +271,10 @@ def _fetch_recent(api: YouTubeApi, cache: Cache, channel: dict, competitor: bool
         items = [i for i in items if i["published_at"]
                  and datetime.fromisoformat(i["published_at"]) >= since]
     channel["recent_ids"] = [i["id"] for i in items]
+    if competitor:
+        channel["competitor_uploads"] = COMPETITOR_UPLOADS
+    else:
+        channel.pop("competitor_uploads", None)
     cache.save()
 
 
